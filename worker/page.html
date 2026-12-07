@@ -1,0 +1,136 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PHASEPAIR | Two-screen relay</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101425;color:#f7f9ff}
+*{box-sizing:border-box}body{margin:0}main{max-width:650px;margin:auto;padding:clamp(14px,4vw,35px)}
+header{display:flex;justify-content:space-between;align-items:center;color:#91e8ff;font-weight:800;letter-spacing:.13em;font-size:13px}
+h1{font-size:clamp(24px,6vw,44px);margin:18px 0 5px;line-height:1.05}p{color:#c3cbea;margin:8px 0 16px}
+section{margin-top:14px;padding:16px;border:1px solid #434d70;background:#191f36;border-radius:14px}
+button,input{border:1px solid #6575a8;border-radius:8px;background:#222d49;color:white;padding:10px;min-height:44px;font:inherit}
+button{cursor:pointer;font-weight:700;touch-action:manipulation} button:focus-visible{outline:3px solid #9af5e1;outline-offset:2px}button:disabled{opacity:.55}button.highlight{background:#9af5e1;color:#132b2d}
+#deck{display:grid;grid-template-columns:repeat(5,1fr);gap:5px}#deck button{font-size:clamp(15px,5vw,29px);padding:5px}
+#solution{font-size:clamp(24px,8vw,54px);letter-spacing:.14em;color:#9af5e1}#charge{touch-action:none;user-select:none}
+[hidden]{display:none!important}#message{min-height:1.5em;color:#ffc08d;font-size:14px;margin-top:7px}
+#invitePanel{display:flex;align-items:center;flex-wrap:wrap;gap:8px}#inviteUrl{flex:1 1 260px;min-width:0;font-size:14px}#inviteHint{width:100%;margin:0;font-size:13px}#joinCode{width:110px}#metrics{display:flex;justify-content:space-between;gap:12px;color:#a6efde;font-variant-numeric:tabular-nums}
+@media(max-height:390px){main{padding:10px 16px}h1{font-size:24px;margin-top:8px}section{margin-top:7px;padding:9px}p{margin:3px 0 8px}}
+</style><main><header><span>PHASEPAIR / TWO-SCREEN RELAY</span><span id="room"></span></header>
+<h1 id="title">Two players. Two screens.</h1><p id="guide">Read it. Tap it. Swap. Open this page on both devices and say each clue aloud.</p>
+<section id="lobby"><button class="highlight" id="create">Create room</button> <label>Room code <input id="joinCode" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="Six-digit room code"></label> <button id="join">Join</button></section>
+<section id="play" hidden><div id="metrics"><span id="score"></span><span id="timer"></span></div><p id="status"></p><div id="solution" hidden></div><div id="deck" hidden>
+<button type="button"></button><button type="button"></button><button type="button"></button><button type="button"></button><button type="button"></button>
+</div><button class="highlight" id="charge" hidden>Hold to charge</button><button class="highlight" id="start" hidden>Start 45 seconds</button><button id="rematch" hidden>Rematch</button></section>
+<section id="invitePanel" hidden><label for="inviteUrl">Invite link</label><input type="text" id="inviteUrl" readonly><button type="button" id="copyInvite">Copy invite</button><p id="inviteHint" aria-live="polite"></p></section><div id="message" aria-live="polite"></div></main>
+<script>
+const el=id=>document.getElementById(id), buttons=[...el('deck').children];
+let session=null,v=null,busy=false,polling=false,hold=null,actEpoch=0,lobbyBusy=false,refreshTimer=null,offline=false;
+try{session=JSON.parse(sessionStorage.getItem('phasepair-seat-v4'))}catch{}
+const inviteRoom=()=>/^#room=([1-9][0-9]{5})$/.exec(location.hash)?.[1];
+function readInvite(){
+ const code=inviteRoom();if(session||!code)return;
+ el('joinCode').value=code;el('guide').textContent='The room code is filled in. Choose Join or press Enter.';
+}
+readInvite();addEventListener('hashchange',readInvite);
+function inviteLink(code){const url=new URL('/',location.origin);url.hash='room='+code;return url.href}
+function renderInvite(s){
+ const display=s.phase==='waiting'&&session.host===true;
+ el('invitePanel').hidden=!display;
+ if(!display)return;
+ const field=el('inviteUrl'), value=inviteLink(session.code);
+ if(field.value!==value){
+  field.value=value;
+  const local=['127.0.0.1','localhost','[::1]'].includes(location.hostname);
+  el('inviteHint').textContent=local?'This address works on this computer only. Open the same reachable site on both devices.':'Share the link or the six-digit room code with your partner.';
+ }
+}
+el('inviteUrl').onclick=e=>e.target.select();
+el('copyInvite').onclick=async()=>{
+ const field=el('inviteUrl');
+ try{await navigator.clipboard.writeText(field.value);el('inviteHint').textContent='Invite copied.'}
+ catch{field.focus();field.select();field.setSelectionRange(0,field.value.length);el('inviteHint').textContent='Link selected. Copy it manually or share the room code.'}
+};
+const fresh=()=>globalThis.crypto.randomUUID?.()??Array.from(crypto.getRandomValues(new Uint8Array(18)),x=>x.toString(16).padStart(2,'0')).join('');
+async function call(name,data={},seat=session){
+ const res=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json',...(seat?{Authorization:'Bearer '+seat.key}:{})},body:JSON.stringify({...data,...(seat?{code:seat.code}:{})}),signal:AbortSignal.timeout(3000)});
+ if(!res.ok)throw Error(String(res.status));return res.json()
+}
+function show(s){
+ v=s;offline=false;el('lobby').hidden=true;el('play').hidden=false;el('message').textContent='';
+ el('room').textContent='Room '+session.code;renderInvite(s);
+ el('score').textContent='Score '+s.score;
+ el('timer').textContent=s.phase==='ready'?'Ready '+Math.ceil(s.readyMs/1000):Math.ceil(s.timeMs/1000)+' sec';
+ el('title').textContent=({waiting:'Waiting for partner',paired:'Both players joined',ready:'Get ready',over:'Round over'})[s.phase]||(s.role==='caller'?'Read the clue':'Tap the shapes');
+ el('guide').textContent=({waiting:'Share the room code in the top right with the other player.',paired:'The host starts the round; the other player can wait.',ready:'The round starts after the countdown.',over:'Choose Rematch on both devices to start again.'})[s.phase]||(s.role==='caller'?'Call out the symbols below in order.':'Listen to your partner and enter the symbols in order.');
+ el('status').textContent=s.phase==='live'?(!s.partnerOnline?'Partner disconnected. Waiting for them to return.':s.relay?(s.charged?(s.role==='operator'?'Relay charged. Correct '+s.step+' / 3':'Relay charged. Keep holding.'):'Relay: reader holds to charge'):'Correct '+s.step+' / 3'):'';
+ el('start').hidden=s.phase!=='paired'||session.host!==true;el('start').disabled=!s.partnerOnline;
+ el('rematch').hidden=s.phase!=='over';el('rematch').disabled=s.waitingRematch;el('rematch').textContent=s.waitingRematch?'Waiting for your partner':'Rematch';
+ el('solution').hidden=!s.sequence;el('solution').textContent=s.sequence?.join(' ')??'';
+ el('deck').hidden=!s.buttons;for(let i=0;i<buttons.length;i++){buttons[i].textContent=s.buttons?.[i]??'';buttons[i].disabled=!s.partnerOnline||(s.relay&&!s.charged)}
+ el('charge').hidden=!(s.sequence&&s.relay);el('charge').disabled=!s.partnerOnline;
+ if(hold&&(hold.round!==s.round||s.phase!=='live'||s.role!=='caller'||!s.partnerOnline))stopHold();
+}
+function lost(){el('invitePanel').hidden=true;offline=true;el('message').textContent='Connection lost. Reconnecting…';el('solution').textContent='';el('solution').hidden=true;el('deck').hidden=true;stopHold()}
+async function poll(){if(!session||busy||polling)return;polling=true;const e=actEpoch;
+ try{const s=await call('state');if(e===actEpoch)show(s)}catch(err){
+  if(e===actEpoch){if(['401','404'].includes(err.message)){stopHold();session=null;sessionStorage.removeItem('phasepair-seat-v4');el('lobby').hidden=false;el('play').hidden=true;el('invitePanel').hidden=true;el('room').textContent='';el('title').textContent='Two players. Two screens.';el('guide').textContent='Create a new room or join another one.';el('message').textContent='That room has expired.'}else lost()}
+ }finally{polling=false}
+}
+async function enter(name){
+ if(lobbyBusy)return;const code=el('joinCode').value.trim();
+ if(name==='join'&&!/^\d{6}$/.test(code)){el('message').textContent='Enter a six-digit room code.';return}
+ lobbyBusy=true;el('create').disabled=el('join').disabled=true;
+ try{session={...await call(name,name==='join'?{code}:{},null),host:name==='create'};sessionStorage.setItem('phasepair-seat-v4',JSON.stringify(session));
+ if(inviteRoom())history.replaceState(null,'',location.pathname+location.search);await poll()}
+ catch(err){el('message').textContent=err.message==='409'?'This room already has two players.':err.message==='404'?'Room not found.':'Could not connect. Try again.'}
+ finally{lobbyBusy=false;el('create').disabled=el('join').disabled=false}
+}
+async function act(action,extra={}){
+ if(!session||busy||offline)return;busy=true;actEpoch++;
+ try{show(await call('act',{action,round:v?.round,...extra}))}
+ catch(e){if(e.message!=='409')lost()}finally{busy=false;poll()}
+}
+function stopHold(){if(!hold)return;const old=hold;hold=null;clearInterval(old.keep);el('charge').textContent='Hold to charge';
+ old.start.finally(()=>call('act',{action:'release',round:old.round,holdId:old.holdId}).catch(()=>{}));
+}
+const chargeButton=el('charge');
+chargeButton.title='Press and hold, or focus here and hold Space or Enter.';
+chargeButton.ariaKeyShortcuts='Space Enter';
+function canHold(){return !hold&&!offline&&!chargeButton.hidden&&!chargeButton.disabled&&v?.phase==='live'&&v?.role==='caller'&&v?.relay&&v?.partnerOnline}
+function beginHold(input){
+    const h=hold={round:v.round,holdId:fresh(),input};chargeButton.textContent='Keep holding…';
+    const args={round:h.round,holdId:h.holdId};
+    h.start=call('act',{...args,action:'hold'}).then(()=>{
+        if(hold!==h)return;
+        let sent=false;
+        h.keep=setInterval(async()=>{
+            if(sent||hold!==h)return;sent=true;
+            try{await call('act',{...args,action:'keep'})}catch{if(hold===h)stopHold()}finally{sent=false}
+        },350);
+    }).catch(()=>{if(hold===h){hold=null;chargeButton.textContent='Hold to charge'}});
+}
+chargeButton.onpointerdown=e=>{
+    if(e.button!==0||!canHold())return;
+    e.preventDefault();chargeButton.setPointerCapture(e.pointerId);beginHold('pointer:'+e.pointerId);
+};
+for(const ev of ['pointerup','pointercancel','lostpointercapture'])chargeButton.addEventListener(ev,e=>{
+    if(hold?.input==='pointer:'+e.pointerId)stopHold();
+});
+const chargeKey=e=>e.key===' '||e.key==='Enter';
+chargeButton.addEventListener('keydown',e=>{
+    if(!chargeKey(e))return;
+    e.preventDefault();if(!e.repeat&&canHold())beginHold('key:'+e.key);
+});
+chargeButton.addEventListener('keyup',e=>{
+    if(!chargeKey(e))return;
+    e.preventDefault();if(hold?.input==='key:'+e.key)stopHold();
+});
+chargeButton.addEventListener('blur',()=>{if(hold?.input.startsWith('key:'))stopHold()});
+el('joinCode').addEventListener('keydown',e=>{
+    if(e.key==='Enter'&&!e.isComposing&&!e.repeat){e.preventDefault();void enter('join')}
+});
+addEventListener('blur',stopHold);addEventListener('pagehide',stopHold);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopHold();else poll()});
+for(const b of buttons)b.onclick=()=>act('tap',{symbol:b.textContent,step:v.step});
+for(const n of ['create','join'])el(n).onclick=()=>enter(n);
+for(const n of ['start','rematch'])el(n).onclick=()=>act(n);
+refreshTimer=setInterval(poll,250);poll();
+</script></html>
